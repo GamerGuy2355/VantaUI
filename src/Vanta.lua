@@ -1,11 +1,12 @@
--- VantaUI v0.5.0
+-- VantaUI v0.6.0
 
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
+local HttpService = game:GetService("HttpService")
 
 local Vanta = {}
 
-Vanta.Version = "0.5.0"
+Vanta.Version = "0.6.0"
 
 Vanta.Themes = {
     Dark = {
@@ -15,7 +16,8 @@ Vanta.Themes = {
         Border = Color3.fromRGB(45, 45, 51),
         Text = Color3.fromRGB(240, 240, 245),
         Muted = Color3.fromRGB(145, 145, 155),
-        Accent = Color3.fromRGB(130, 110, 255)
+        Accent = Color3.fromRGB(130, 110, 255),
+        AccentText = Color3.fromRGB(255, 255, 255)
     }
 }
 
@@ -47,7 +49,7 @@ Vanta:RegisterTheme("Light", {
     Border = Color3.fromRGB(211, 218, 230),
     Text = Color3.fromRGB(30, 36, 48),
     Muted = Color3.fromRGB(99, 109, 125),
-    Accent = Color3.fromRGB(93, 123, 230)
+    Accent = Color3.fromRGB(69, 93, 190)
 })
 
 Vanta:RegisterTheme("Obsidian", {
@@ -122,6 +124,7 @@ function Vanta:Window(options)
         themeName = "Dark"
     end
 
+    local animationsEnabled = options.Animations ~= false
     local accentOverride = options.Accent
     local palette = table.clone(library.Themes[themeName])
 
@@ -154,7 +157,15 @@ function Vanta:Window(options)
         return value
     end
 
+    local CancelColorTween
+
     local function SetProperty(object, property, value)
+        if colorTweens[object] and CancelColorTween then
+            CancelColorTween(object)
+            for other, key in pairs(bindings[object] or {}) do
+                if other ~= property then object[other] = palette[key] end
+            end
+        end
         object[property] = Resolve(object, property, value)
     end
 
@@ -180,7 +191,7 @@ function Vanta:Window(options)
         return object
     end
 
-    local function CancelColorTween(object)
+    CancelColorTween = function(object)
         local oldTween = colorTweens[object]
         if oldTween then
             colorTweens[object] = nil
@@ -197,6 +208,14 @@ function Vanta:Window(options)
                 hasThemeColor = true
             end
             resolved[property] = Resolve(object, property, value)
+        end
+
+        if not animationsEnabled then
+            CancelColorTween(object)
+            for property, value in pairs(resolved) do
+                object[property] = value
+            end
+            return
         end
 
         if not hasThemeColor then
@@ -228,27 +247,48 @@ function Vanta:Window(options)
     end
 
     local function RefreshTheme(animated)
+        local previous = palette
         palette = table.clone(library.Themes[themeName])
         if accentOverride then
             palette.Accent = accentOverride
         end
 
+        local changed = {}
+        for key, color in pairs(palette) do
+            if previous[key] ~= color then
+                changed[key] = true
+            end
+        end
+
+        -- Accent drags no longer repaint the entire UI.
+        if not next(changed) then return end
+
         for object, properties in pairs(bindings) do
             if object.Parent then
-                CancelColorTween(object)
-
-                if animated then
-                    local goals = {}
-                    for property, key in pairs(properties) do
+                local goals = {}
+                for property, key in pairs(properties) do
+                    if changed[key] then
                         goals[property] = theme[key]
                     end
+                end
 
-                    if next(goals) then
-                        Animate(object, goals, 0.22)
+                if next(goals) then
+                    -- If a theme tween is active, finish all its targets
+                    -- instead of leaving unrelated colors halfway between.
+                    if colorTweens[object] then
+                        for property, key in pairs(properties) do
+                            goals[property] = theme[key]
+                        end
                     end
-                else
-                    for property, key in pairs(properties) do
-                        object[property] = palette[key]
+
+                    CancelColorTween(object)
+
+                    if animated then
+                        Animate(object, goals, 0.22)
+                    else
+                        for property, token in pairs(goals) do
+                            object[property] = palette[token.VantaThemeKey]
+                        end
                     end
                 end
             else
@@ -257,6 +297,7 @@ function Vanta:Window(options)
             end
         end
     end
+
 
     local gui = Create("ScreenGui", {
         Name = "VantaUI",
@@ -365,9 +406,7 @@ end)
         UDim2.new(1, -42, 0, 11)
     )
 
-    close.Activated:Connect(function()
-        gui:Destroy()
-    end)
+
 
     local sidebar = Create("Frame", {
         Position = UDim2.fromOffset(10, 52),
@@ -396,20 +435,60 @@ end)
     }, main)
 
     local scale = Create("UIScale", {
-        Scale = 0.92
+        Scale = animationsEnabled and 0.92 or 1
     }, main)
 
     Animate(scale, {Scale = 1}, 0.3)
 
     local window = {}
     local tabs = {}
+    local registry = {}
+    local recordByRow = setmetatable({}, {__mode = "k"})
+    local records = {}
+    local mutedCallbacks = false
+    local initialTheme = themeName
+    local initialAccent = accentOverride
+    local activeTabName
+    local destroyed = false
+
+    local function Invoke(config, ...)
+        if mutedCallbacks or type(config.Callback) ~= "function" then
+            return
+        end
+
+        local ok, err = pcall(config.Callback, ...)
+        if not ok then
+            warn("[VantaUI] Component callback failed: " .. tostring(err))
+        end
+    end
+
+
+    function window:GetGui()
+        return gui
+    end
+
+    function window:GetFrame()
+        return main
+    end
+
+    function window:IsDestroyed()
+        return destroyed
+    end
+
+    function window:GetAnimations()
+        return animationsEnabled
+    end
+
+    function window:SetAnimations(enabled)
+        animationsEnabled = enabled == true
+    end
 
     function window:GetTheme()
         return themeName
     end
 
     function window:SetTheme(name, animated)
-        if not library.Themes[name] then
+        if destroyed or not library.Themes[name] then
             return false
         end
 
@@ -423,6 +502,7 @@ end)
     end
 
     function window:SetAccent(color, animated)
+        if destroyed then return false end
         assert(color == nil or typeof(color) == "Color3",
             "Accent must be a Color3 or nil")
         accentOverride = color
@@ -527,6 +607,22 @@ end)
     dockStatus.TextXAlignment = Enum.TextXAlignment.Right
     SetProperty(dockStatus, "TextColor3", theme.Muted)
 
+    function window:GetDock()
+        return dock
+    end
+
+    function window:GetTitle()
+        return title.Text
+    end
+
+    function window:SetTitle(text)
+        if destroyed then return end
+        title.Text = tostring(text or "VantaUI")
+        if options.DockTitle == nil then
+            dockTitle.Text = title.Text
+        end
+    end
+
     function window:SetDockStatus(text)
         dockStatus.Text = tostring(text or "")
     end
@@ -557,6 +653,14 @@ end)
             geometryTween:Cancel()
         end
 
+        if not animationsEnabled then
+            for property, value in pairs(goal) do
+                main[property] = value
+            end
+            geometryTween = nil
+            return
+        end
+
         geometryTween = TweenService:Create(
             main,
             TweenInfo.new(
@@ -566,6 +670,14 @@ end)
             goal
         )
         geometryTween:Play()
+    end
+
+    local function DelayTransition(duration, callback)
+        if animationsEnabled then
+            task.delay(duration, callback)
+        else
+            callback()
+        end
     end
 
     local function AtDockPosition()
@@ -624,7 +736,7 @@ end)
                     Position = AtDockPosition()
                 }, 0.3)
 
-                task.delay(0.3, function()
+                DelayTransition(0.3, function()
                     ShowDock(id)
                 end)
             else
@@ -634,7 +746,7 @@ end)
                     Animate(dock, {GroupTransparency = 1}, 0.12)
                     Animate(dockScale, {Scale = 0.94}, 0.12)
 
-                    task.delay(0.12, function()
+                    DelayTransition(0.12, function()
                         if id == transitionId and not minimized and gui.Parent then
                             dock.Visible = false
                         end
@@ -650,7 +762,7 @@ end)
                     Position = expandedPosition
                 }, 0.3)
 
-                task.delay(0.3, function()
+                DelayTransition(0.3, function()
                     if id ~= transitionId or minimized or not gui.Parent then
                         return
                     end
@@ -680,7 +792,7 @@ end)
                     Position = expandedPosition
                 }, 0.25)
 
-                task.delay(0.25, function()
+                DelayTransition(0.25, function()
                     if id ~= transitionId or minimized or not gui.Parent then
                         return
                     end
@@ -775,12 +887,39 @@ end)
     end
 
     function window:Destroy()
+        if destroyed then return end
+        destroyed = true
+        transitionId += 1
+
+        if geometryTween then
+            geometryTween:Cancel()
+        end
+
+        for object in pairs(colorTweens) do
+            CancelColorTween(object)
+        end
+
+        table.clear(bindings)
+        table.clear(registry)
+        table.clear(records)
+        table.clear(recordByRow)
+        table.clear(tabs)
         gui:Destroy()
     end
 
-    function window:SetVisible(visible)
-        gui.Enabled = visible
+    function window:IsVisible()
+        return not destroyed and gui.Enabled
     end
+
+    function window:SetVisible(visible)
+        if not destroyed then
+            gui.Enabled = visible == true
+        end
+    end
+
+    close.Activated:Connect(function()
+        window:Destroy()
+    end)
 
 
 local holder = Create("Frame", {
@@ -800,9 +939,20 @@ Create("UIListLayout", {
     VerticalAlignment = Enum.VerticalAlignment.Bottom
 }, holder)
 
+local notifications = {}
+local maxNotifications = math.clamp(
+    math.floor(tonumber(options.MaxNotifications) or 4), 1, 8
+)
+
 function window:Notify(config)
+    if destroyed then return nil end
     if type(config) == "string" then
         config = {Text = config}
+    end
+    config = config or {}
+
+    while #notifications >= maxNotifications do
+        notifications[1]:Dismiss(true)
     end
 
     local colors = {
@@ -813,34 +963,34 @@ function window:Notify(config)
     }
 
     local color = colors[config.Type or "Info"] or theme.Accent
+    local duration = math.max(0, tonumber(config.Duration) or 4)
 
     local card = Create("CanvasGroup", {
-        Size = UDim2.new(1, 0, 0, 80),
+        Size = UDim2.new(1, 0, 0, 86),
         BackgroundColor3 = theme.Surface,
         BorderSizePixel = 0,
         GroupTransparency = 1
     }, holder)
 
     Corner(card, 10)
+    Create("UIStroke", {Color = theme.Border, Thickness = 1}, card)
 
     local heading = Label(
-        card,
-        config.Title or "VantaUI",
+        card, tostring(config.Title or "VantaUI"),
         UDim2.new(1, -48, 0, 28),
         UDim2.fromOffset(14, 4)
     )
-
+    heading.TextTruncate = Enum.TextTruncate.AtEnd
     SetProperty(heading, "TextColor3", color)
     heading.Font = Enum.Font.GothamBold
 
     local message = Label(
-        card,
-        config.Text or "",
-        UDim2.new(1, -28, 0, 42),
+        card, tostring(config.Text or ""),
+        UDim2.new(1, -28, 0, 40),
         UDim2.fromOffset(14, 30)
     )
-
     message.TextWrapped = true
+    message.TextTruncate = Enum.TextTruncate.AtEnd
     SetProperty(message, "TextColor3", theme.Muted)
 
     local dismiss = Button(
@@ -849,107 +999,805 @@ function window:Notify(config)
         UDim2.new(1, -34, 0, 4)
     )
 
+    local notice = {}
     local closing = false
+    local timerTween
+    local timeoutTask
 
-    local function Dismiss()
-        if closing or not card.Parent then return end
-
+    function notice:Dismiss(immediate)
+        if closing then return end
         closing = true
+        local index = table.find(notifications, self)
+        if index then table.remove(notifications, index) end
 
-        Animate(card, {
-            GroupTransparency = 1
-        })
+        if timerTween then timerTween:Cancel() end
+        if timeoutTask then
+            pcall(task.cancel, timeoutTask)
+            timeoutTask = nil
+        end
 
-        task.delay(0.2, function()
-            if card.Parent then
-                card:Destroy()
+        if not card.Parent then return end
+
+        if immediate then
+            card:Destroy()
+            return
+        end
+
+        Animate(card, {GroupTransparency = 1}, 0.18)
+        task.delay(0.18, function()
+            if card.Parent then card:Destroy() end
+        end)
+    end
+
+    function notice:SetText(text)
+        if card.Parent then message.Text = tostring(text) end
+    end
+
+    table.insert(notifications, notice)
+
+    card.Destroying:Connect(function()
+        local index = table.find(notifications, notice)
+        if index then table.remove(notifications, index) end
+        if timerTween then timerTween:Cancel() end
+        if timeoutTask then
+            pcall(task.cancel, timeoutTask)
+            timeoutTask = nil
+        end
+    end)
+
+    dismiss.Activated:Connect(function()
+        notice:Dismiss()
+    end)
+
+    Animate(card, {GroupTransparency = 0})
+
+    if duration > 0 then
+        local bar = Create("Frame", {
+            Position = UDim2.new(0, 12, 1, -8),
+            Size = UDim2.new(1, -24, 0, 3),
+            BackgroundColor3 = theme.Border,
+            BorderSizePixel = 0
+        }, card)
+        Corner(bar, 2)
+
+        local remaining = Create("Frame", {
+            Size = UDim2.fromScale(1, 1),
+            BackgroundColor3 = color,
+            BorderSizePixel = 0
+        }, bar)
+        Corner(remaining, 2)
+
+        timerTween = TweenService:Create(
+            remaining, TweenInfo.new(duration, Enum.EasingStyle.Linear),
+            {Size = UDim2.fromScale(0, 1)}
+        )
+        timerTween:Play()
+
+        timeoutTask = task.delay(duration, function()
+            timeoutTask = nil
+            notice:Dismiss()
+        end)
+    end
+
+    return notice
+end
+
+function window:ClearNotifications(immediate)
+    local copy = table.clone(notifications)
+    for _, notice in ipairs(copy) do
+        notice:Dismiss(immediate)
+    end
+end
+
+    -- SEARCH, TOOLTIPS, AND COMPONENT REGISTRY
+
+    local search
+    local hiddenBySearch = setmetatable({}, {__mode = "k"})
+    local filterQueued = false
+
+    local function BuildSearchText(name, config)
+        local parts = {
+            tostring(name or ""),
+            tostring(config.Description or ""),
+            tostring(config.Tooltip or ""),
+            tostring(config.Keywords or "")
+        }
+
+        if type(config.Options) == "table" then
+            for _, option in ipairs(config.Options) do
+                table.insert(parts, tostring(option))
+            end
+        end
+
+        return string.lower(table.concat(parts, " "))
+    end
+
+    local function FilterComponents()
+        if destroyed then return end
+
+        local query = search and string.lower(search.Text) or ""
+
+        for _, item in ipairs(tabs) do
+            for _, child in ipairs(item.Page:GetChildren()) do
+                if not child:IsA("GuiObject") then continue end
+
+                local record = recordByRow[child]
+                if record then
+                    local matches = query == ""
+                        or string.find(record.Search, query, 1, true) ~= nil
+
+                    local visible = record.Visible and matches
+                    if child.Visible ~= visible then
+                        child.Visible = visible
+                    end
+                else
+                    -- Plain labels created by older code remain searchable.
+                    local text = ""
+                    if query ~= "" then
+                        if child:IsA("TextLabel") or child:IsA("TextButton") then
+                            text = child.Text
+                        end
+
+                        for _, part in ipairs(child:GetDescendants()) do
+                            if part:IsA("TextLabel") or part:IsA("TextButton") then
+                                text ..= " " .. part.Text
+                            end
+                        end
+                    end
+
+                    local matches = query == ""
+                        or string.find(string.lower(text), query, 1, true) ~= nil
+
+                    if matches then
+                        if hiddenBySearch[child] then
+                            child.Visible = true
+                            hiddenBySearch[child] = nil
+                        end
+                    elseif child.Visible then
+                        hiddenBySearch[child] = true
+                        child.Visible = false
+                    end
+                end
+            end
+        end
+    end
+
+    local function QueueFilter()
+        if filterQueued or destroyed then return end
+        filterQueued = true
+        task.defer(function()
+            filterQueued = false
+            FilterComponents()
+        end)
+    end
+
+    if options.Search == true then
+        search = Create("TextBox", {
+            Text = "",
+            PlaceholderText = "Search components...",
+            PlaceholderColor3 = theme.Muted,
+            TextColor3 = theme.Text,
+            BackgroundColor3 = theme.Surface,
+            Font = Enum.Font.Gotham,
+            TextSize = 13,
+            ClearTextOnFocus = false,
+            BorderSizePixel = 0,
+            Size = UDim2.new(1, -6, 0, 34)
+        }, content)
+
+        Corner(search, 8)
+        Create("UIPadding", {
+            PaddingLeft = UDim.new(0, 10),
+            PaddingRight = UDim.new(0, 10)
+        }, search)
+
+        search:GetPropertyChangedSignal("Text"):Connect(QueueFilter)
+    end
+
+    function window:SetSearch(query)
+        if not search or destroyed then return false end
+        search.Text = tostring(query or "")
+        QueueFilter()
+        return true
+    end
+
+    function window:GetSearch()
+        return search and search.Text or ""
+    end
+
+    local tooltip
+    local tooltipLabel
+    local tooltipEpoch = 0
+    local tooltipOwner
+
+    local function HideTooltip()
+        tooltipEpoch += 1
+        tooltipOwner = nil
+        if tooltip and tooltip.Parent then tooltip.Visible = false end
+    end
+
+    local function EnsureTooltip()
+        if tooltip then return end
+
+        tooltip = Create("Frame", {
+            Size = UDim2.fromOffset(260, 50),
+            BackgroundColor3 = theme.Sidebar,
+            BorderSizePixel = 0,
+            Active = false,
+            Visible = false,
+            ZIndex = 35
+        }, gui)
+
+        Corner(tooltip, 8)
+        Create("UIStroke", {
+            Thickness = 1,
+            Color = theme.Border
+        }, tooltip)
+
+        tooltipLabel = Label(tooltip, "",
+            UDim2.new(1, -20, 1, -14),
+            UDim2.fromOffset(10, 7))
+        tooltipLabel.TextSize = 12
+        tooltipLabel.TextWrapped = true
+        tooltipLabel.TextYAlignment = Enum.TextYAlignment.Center
+    end
+
+    local function ShowTooltip(record)
+        HideTooltip()
+
+        if not record.Tooltip or record.Tooltip == "" or destroyed then
+            return
+        end
+
+        local id = tooltipEpoch
+        tooltipOwner = record
+
+        task.delay(tonumber(options.TooltipDelay) or 0.35, function()
+            local row = record.Row
+            if id ~= tooltipEpoch or destroyed or not content.Visible
+                or not row.Parent or not row.Visible
+                or not row.Parent.Visible or not gui.Enabled then
+                return
+            end
+
+            EnsureTooltip()
+            local canvas = gui.AbsoluteSize
+            local width = math.max(1, math.min(260, canvas.X - 16))
+            local height = math.max(40, math.min(112,
+                30 + math.ceil(#record.Tooltip / 35) * 14))
+            local rowPoint = row.AbsolutePosition - gui.AbsolutePosition
+
+            local x = math.clamp(
+                rowPoint.X + row.AbsoluteSize.X / 2 - width / 2,
+                8, math.max(8, canvas.X - width - 8)
+            )
+            local y = rowPoint.Y + row.AbsoluteSize.Y + 5
+
+            if y + height > canvas.Y - 8 then
+                y = math.max(8, rowPoint.Y - height - 5)
+            end
+
+            tooltipLabel.Text = record.Tooltip
+            tooltip.Size = UDim2.fromOffset(width, height)
+            tooltip.Position = UDim2.fromOffset(x, y)
+            tooltip.Visible = true
+        end)
+    end
+
+    content:GetPropertyChangedSignal("Visible"):Connect(function()
+        if not content.Visible then HideTooltip() end
+    end)
+
+    gui:GetPropertyChangedSignal("Enabled"):Connect(function()
+        if not gui.Enabled then HideTooltip() end
+    end)
+
+    local function ConnectTooltip(record)
+        if record.TooltipConnected then return end
+        record.TooltipConnected = true
+        local row = record.Row
+
+        row.MouseEnter:Connect(function()
+            ShowTooltip(record)
+        end)
+
+        row.MouseLeave:Connect(function()
+            if tooltipOwner == record then HideTooltip() end
+        end)
+
+        row:GetPropertyChangedSignal("Visible"):Connect(function()
+            if not row.Visible and tooltipOwner == record then
+                HideTooltip()
             end
         end)
     end
 
-    dismiss.Activated:Connect(Dismiss)
+    local function EncodeValue(value)
+        local kind = typeof(value)
+        if kind == "Color3" then
+            return "#" .. value:ToHex():upper()
+        elseif kind == "string" or kind == "boolean" then
+            return value
+        elseif kind == "number" then
+            if value == value and value > -math.huge and value < math.huge then
+                return value
+            end
+        elseif kind == "table" then
+            local result = {}
 
-    Animate(card, {
-        GroupTransparency = 0
-    })
+            for key, item in pairs(value) do
+                local t = typeof(item)
+                if type(key) ~= "number" or key < 1 or key > #value
+                    or key % 1 ~= 0
+                    or (t ~= "string" and t ~= "boolean" and t ~= "number") then
+                    return nil
+                end
 
-    task.delay(config.Duration or 4, Dismiss)
-end
-
-
-
-local search
-local hiddenBySearch = setmetatable({}, {
-    __mode = "k"
-})
-
-local function FilterComponents()
-    if not search then return end
-
-    local query = string.lower(search.Text)
-
-    for _, item in ipairs(tabs) do
-        for _, child in ipairs(item.Page:GetChildren()) do
-            if not child:IsA("GuiObject") then
-                continue
+                local encoded = EncodeValue(item)
+                if encoded == nil then return nil end
+                result[key] = encoded
             end
 
-            local text = ""
+            return result
+        end
+        return nil
+    end
 
-            if child:IsA("TextButton")
-                or child:IsA("TextLabel") then
-                text = child.Text
-            end
+    local function SetComponentEnabled(record, enabled)
+        local row = record.Row
+        enabled = enabled == true
 
-            for _, descendant in ipairs(child:GetDescendants()) do
-                if descendant:IsA("TextLabel")
-                    or descendant:IsA("TextButton") then
-                    text ..= " " .. descendant.Text
+        if not row.Parent then return false end
+        if record.Enabled == enabled then return true end
+
+        record.Enabled = enabled
+
+        if not enabled then
+            local nodes = row:GetDescendants()
+            table.insert(nodes, row)
+
+            for _, object in ipairs(nodes) do
+                if object:IsA("GuiButton") then
+                    record.DisabledProperties[object] = {
+                        Interactable = object.Interactable,
+                        Selectable = object.Selectable
+                    }
+                    object.Interactable = false
+                    object.Selectable = false
+                elseif object:IsA("TextBox") then
+                    record.DisabledProperties[object] = {
+                        TextEditable = object.TextEditable,
+                        Interactable = object.Interactable,
+                        Selectable = object.Selectable
+                    }
+                    object.TextEditable = false
+                    object.Interactable = false
+                    object.Selectable = false
+                elseif object:IsA("UIDragDetector") then
+                    record.DisabledProperties[object] = {
+                        Enabled = object.Enabled
+                    }
+                    object.Enabled = false
                 end
             end
-
-            local matches = query == ""
-                or string.find(
-                    string.lower(text),
-                    query, 1, true
-                ) ~= nil
-
-            if matches then
-                if hiddenBySearch[child] then
-                    child.Visible = true
-                    hiddenBySearch[child] = nil
+        else
+            for object, properties in pairs(record.DisabledProperties) do
+                if object.Parent then
+                    for property, value in pairs(properties) do
+                        object[property] = value
+                    end
                 end
-            elseif child.Visible then
-                hiddenBySearch[child] = true
-                child.Visible = false
+            end
+            table.clear(record.DisabledProperties)
+        end
+
+        if record.DisabledOverlay then
+            record.DisabledOverlay.Visible = not enabled
+        end
+
+        if not enabled and tooltipOwner == record then HideTooltip() end
+        return true
+    end
+
+    local function RegisterComponent(tabName, name, kind, row, handle, config)
+        config = config or {}
+        handle = handle or {}
+        local baseId = tostring(config.Id or (tabName .. "/" .. tostring(name)))
+        local id = baseId
+        local index = 2
+
+        while registry[id] do
+            id = baseId .. "#" .. index
+            index += 1
+        end
+
+        if config.Id and id ~= baseId then
+            warn("[VantaUI] Duplicate component id: " .. baseId)
+        end
+
+        local record = {
+            Id = id,
+            Name = tostring(name),
+            Kind = kind,
+            Tab = tabName,
+            Row = row,
+            Handle = handle,
+            Visible = config.Visible ~= false,
+            Enabled = true,
+            Save = config.Save ~= false
+                and type(handle.Get) == "function"
+                and type(handle.Set) == "function",
+            Search = BuildSearchText(name, config),
+            Config = config,
+            Tooltip = config.Tooltip and tostring(config.Tooltip) or nil,
+            DisabledProperties = setmetatable({}, {__mode = "k"})
+        }
+
+        handle.Id = id
+        handle.Instance = row
+
+        if record.Save then
+            local ok, value = pcall(handle.Get, handle)
+            if ok then record.Default = EncodeValue(value) end
+        end
+
+        registry[id] = record
+        recordByRow[row] = record
+        table.insert(records, record)
+
+        if kind ~= "Paragraph" and kind ~= "Progress" and kind ~= "Divider" then
+            local overlay = Create("Frame", {
+                Size = UDim2.fromScale(1, 1),
+                BackgroundColor3 = theme.Background,
+                BackgroundTransparency = 0.5,
+                BorderSizePixel = 0,
+                ZIndex = 50,
+                Visible = false,
+                Active = false
+            }, row)
+            Corner(overlay, 8)
+            record.DisabledOverlay = overlay
+        end
+
+        function handle:SetVisible(visible)
+            if not row.Parent then return false end
+            record.Visible = visible == true
+            FilterComponents()
+            return true
+        end
+
+        function handle:IsVisible()
+            return record.Visible
+        end
+
+        function handle:SetEnabled(enabled)
+            return SetComponentEnabled(record, enabled)
+        end
+
+        function handle:IsEnabled()
+            return record.Enabled
+        end
+
+        function handle:SetTooltip(text)
+            if text == nil then
+                record.Tooltip = nil
+            else
+                record.Tooltip = tostring(text)
+            end
+            config.Tooltip = record.Tooltip
+            record.Search = BuildSearchText(name, config)
+            if record.Tooltip then ConnectTooltip(record) end
+            QueueFilter()
+        end
+
+        function handle:Destroy()
+            if row.Parent then row:Destroy() end
+        end
+
+        function handle:Reset()
+            if record.Default ~= nil and type(self.Set) == "function" then
+                return self:Set(record.Default)
+            end
+            return false
+        end
+
+        row.Destroying:Connect(function()
+            if tooltipOwner == record then HideTooltip() end
+            if registry[id] == record then registry[id] = nil end
+            recordByRow[row] = nil
+            local position = table.find(records, record)
+            if position then table.remove(records, position) end
+        end)
+
+        if record.Tooltip then ConnectTooltip(record) end
+        if config.Disabled == true then SetComponentEnabled(record, false) end
+        if not record.Visible then row.Visible = false end
+        if search and search.Text ~= "" then QueueFilter() end
+
+        return handle
+    end
+
+    function window:GetComponent(id)
+        local record = registry[tostring(id)]
+        return record and record.Handle or nil
+    end
+
+    function window:GetComponents()
+        local result = {}
+
+        for _, record in ipairs(records) do
+            table.insert(result, {
+                Id = record.Id,
+                Name = record.Name,
+                Kind = record.Kind,
+                Tab = record.Tab,
+                Enabled = record.Enabled,
+                Visible = record.Visible
+            })
+        end
+
+        return result
+    end
+
+    -- CONFIGURATION: JSON-only, without file or network access.
+
+    function window:GetConfig()
+        local values = {}
+
+        for _, record in ipairs(records) do
+            if record.Save and record.Row.Parent then
+                local ok, value = pcall(record.Handle.Get, record.Handle)
+                if ok then
+                    local encoded = EncodeValue(value)
+                    if encoded ~= nil then values[record.Id] = encoded end
+                end
             end
         end
+
+        return {
+            Schema = 1,
+            Theme = themeName,
+            Accent = accentOverride and ("#" .. accentOverride:ToHex()) or false,
+            Values = values
+        }
     end
-end
 
-if options.Search == true then
-    search = Create("TextBox", {
-        Text = "",
-        PlaceholderText = "Search components...",
-        PlaceholderColor3 = theme.Muted,
-        TextColor3 = theme.Text,
-        BackgroundColor3 = theme.Surface,
-        Font = Enum.Font.Gotham,
-        TextSize = 13,
-        ClearTextOnFocus = false,
-        BorderSizePixel = 0,
-        Size = UDim2.new(1, -6, 0, 34)
-    }, content)
+    function window:ExportConfig()
+        local ok, result = pcall(function()
+            return HttpService:JSONEncode(self:GetConfig())
+        end)
 
-    Corner(search, 8)
+        if ok then return result end
+        return nil, tostring(result)
+    end
 
-    search:GetPropertyChangedSignal("Text"):Connect(
-        FilterComponents
-    )
-end
+    local function ValidConfigValue(kind, value)
+        if kind == "Toggle" then
+            return type(value) == "boolean"
+        elseif kind == "Slider" or kind == "Progress" then
+            return type(value) == "number"
+                and value == value and math.abs(value) < math.huge
+        elseif kind == "Input" then
+            return type(value) == "string"
+        elseif kind == "ColorPicker" then
+            return type(value) == "string"
+                and value:match("^#%x%x%x%x%x%x$") ~= nil
+        elseif kind == "MultiDropdown" then
+            if type(value) ~= "table" then return false end
+            for key, item in pairs(value) do
+                local t = type(item)
+                if type(key) ~= "number" or key < 1 or key > #value
+                    or key % 1 ~= 0
+                    or (t ~= "string" and t ~= "number" and t ~= "boolean") then
+                    return false
+                end
+            end
+            return true
+        elseif kind == "Dropdown" or kind == "Segmented" then
+            local t = type(value)
+            return t == "string" or t == "number" or t == "boolean"
+        end
 
+        return false
+    end
+
+    function window:ImportConfig(data, opts)
+        opts = type(opts) == "table" and opts or {}
+        if destroyed then return false, "Window destroyed" end
+
+        if type(data) == "string" then
+            local ok, decoded = pcall(function()
+                return HttpService:JSONDecode(data)
+            end)
+            if not ok then return false, "Invalid JSON" end
+            data = decoded
+        end
+
+        if type(data) ~= "table" or data.Schema ~= 1
+            or type(data.Values) ~= "table" then
+            return false, "Invalid Vanta configuration schema"
+        end
+
+        local report = {Applied = 0, Skipped = 0, Errors = {}}
+
+        if data.Theme ~= nil then
+            if type(data.Theme) == "string" and library.Themes[data.Theme] then
+                themeName = data.Theme
+            else
+                table.insert(report.Errors, "Unknown theme")
+            end
+        end
+
+        if data.Accent == false then
+            accentOverride = nil
+        elseif type(data.Accent) == "string"
+            and data.Accent:match("^#%x%x%x%x%x%x$") then
+            accentOverride = Color3.fromHex(data.Accent)
+        elseif data.Accent ~= nil then
+            table.insert(report.Errors, "Invalid accent")
+        end
+
+        RefreshTheme(opts.Animated == true)
+
+        local previousMuted = mutedCallbacks
+        mutedCallbacks = opts.Silent ~= false or previousMuted
+
+        for id, value in pairs(data.Values) do
+            local record = registry[id]
+            if record and record.Save and record.Row.Parent
+                and ValidConfigValue(record.Kind, value) then
+
+                local ok, result = pcall(record.Handle.Set, record.Handle, value)
+                if ok and result ~= false then
+                    report.Applied += 1
+                else
+                    report.Skipped += 1
+                    table.insert(report.Errors, tostring(id) .. ": rejected value")
+                end
+            else
+                report.Skipped += 1
+            end
+        end
+
+        mutedCallbacks = previousMuted
+        QueueFilter()
+        return true, report
+    end
+
+    function window:ResetConfig(opts)
+        local values = {}
+
+        for _, record in ipairs(records) do
+            if record.Save and record.Default ~= nil then
+                values[record.Id] = record.Default
+            end
+        end
+
+        return self:ImportConfig({
+            Schema = 1,
+            Theme = initialTheme,
+            Accent = initialAccent and ("#" .. initialAccent:ToHex()) or false,
+            Values = values
+        }, opts)
+    end
+
+    function window:GetActiveTab()
+        return activeTabName
+    end
+
+    function window:SelectTab(name)
+        for _, item in ipairs(tabs) do
+            if item.Name == tostring(name) then
+                item.Select()
+                return true
+            end
+        end
+        return false
+    end
+
+    -- CONFIRMATION DIALOGS
+
+    local activeDialog
+
+    function window:Confirm(config)
+        if destroyed then return nil end
+        if type(config) == "string" then
+            config = {Text = config}
+        end
+        config = config or {}
+
+        if activeDialog then activeDialog:Close(false, true) end
+        HideTooltip()
+
+        local overlay = Create("TextButton", {
+            Text = "",
+            Size = UDim2.fromScale(1, 1),
+            BackgroundColor3 = Color3.new(0, 0, 0),
+            BackgroundTransparency = 1,
+            AutoButtonColor = false,
+            BorderSizePixel = 0,
+            Selectable = false,
+            Active = true,
+            ZIndex = 60
+        }, gui)
+
+        local panel = Create("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Position = UDim2.fromScale(0.5, 0.5),
+            Size = UDim2.new(0.88, 0, 0, 190),
+            BackgroundColor3 = theme.Background,
+            BorderSizePixel = 0
+        }, overlay)
+
+        Corner(panel, 12)
+        Create("UISizeConstraint", {
+            MaxSize = Vector2.new(420, 190)
+        }, panel)
+        Create("UIStroke", {Color = theme.Border, Thickness = 1}, panel)
+
+        local dialogScale = Create("UIScale", {Scale = 0.94}, panel)
+
+        local heading = Label(panel, tostring(config.Title or "Confirm"),
+            UDim2.new(1, -32, 0, 32), UDim2.fromOffset(16, 10))
+        heading.TextSize = 18
+        heading.Font = Enum.Font.GothamBold
+        heading.TextTruncate = Enum.TextTruncate.AtEnd
+
+        local body = Label(panel, tostring(config.Text or "Continue?"),
+            UDim2.new(1, -32, 1, -100), UDim2.fromOffset(16, 48))
+        body.TextWrapped = true
+        body.TextYAlignment = Enum.TextYAlignment.Top
+        SetProperty(body, "TextColor3", theme.Muted)
+
+        local cancel = Button(panel, tostring(config.CancelText or "Cancel"),
+            UDim2.new(0.5, -20, 0, 38), UDim2.new(0, 16, 1, -52))
+
+        local accept = Button(panel, tostring(config.ConfirmText or "Continue"),
+            UDim2.new(0.5, -20, 0, 38), UDim2.new(0.5, 4, 1, -52))
+        SetProperty(accept, "BackgroundColor3", theme.Accent)
+        SetProperty(accept, "TextColor3", Color3.new(1, 1, 1))
+
+        local dialog = {}
+        local closed = false
+        activeDialog = dialog
+
+        function dialog:Close(accepted, silent)
+            if closed then return end
+            closed = true
+
+            if activeDialog == self then activeDialog = nil end
+            if overlay.Parent then overlay:Destroy() end
+
+            if not silent and not destroyed then
+                Invoke(config, accepted == true)
+            end
+        end
+
+        cancel.Activated:Connect(function() dialog:Close(false) end)
+        accept.Activated:Connect(function() dialog:Close(true) end)
+
+        if config.DismissOnOutside then
+            overlay.Activated:Connect(function(input)
+                if not input then return end
+                local pos = input.Position
+                local topLeft = panel.AbsolutePosition
+                local size = panel.AbsoluteSize
+                if pos.X < topLeft.X or pos.X > topLeft.X + size.X
+                    or pos.Y < topLeft.Y or pos.Y > topLeft.Y + size.Y then
+                    dialog:Close(false)
+                end
+            end)
+        end
+
+        Animate(overlay, {BackgroundTransparency = 0.46}, 0.18)
+        Animate(dialogScale, {Scale = 1}, 0.22)
+
+        return dialog
+    end
 
     function window:Tab(name)
+        local tabName = tostring(name)
+        name = tabName
         local tabButton = Button(
             sidebar,
             name,
@@ -976,25 +1824,31 @@ end
 
         page.ChildAdded:Connect(function()
             if search and search.Text ~= "" then
-                task.defer(FilterComponents)
+                QueueFilter()
             end
         end)
 
         local function Select()
+            activeTabName = tabName
+            HideTooltip()
             for _, item in ipairs(tabs) do
                 item.Page.Visible = item.Page == page
 
                 Animate(item.Button, {
                     BackgroundColor3 =
                         item.Page == page and theme.Accent
-                        or theme.Surface
+                        or theme.Surface,
+                    TextColor3 = item.Page == page
+                        and theme.AccentText or theme.Text
                 })
             end
         end
 
         table.insert(tabs, {
+            Name = tabName,
             Page = page,
-            Button = tabButton
+            Button = tabButton,
+            Select = Select
         })
 
         tabButton.Activated:Connect(Select)
@@ -1003,7 +1857,11 @@ end
             Select()
         end
 
-        local tab = {}
+        local tab = {Name = tabName, Instance = page}
+
+        function tab:Select()
+            Select()
+        end
 
         function tab:Label(text)
             local label = Label(
@@ -1050,8 +1908,21 @@ end
             end
 
             button.Activated:Connect(function()
-                if config.Callback then
-                    config.Callback()
+                if config.Confirm then
+                    local info = type(config.Confirm) == "table"
+                        and table.clone(config.Confirm) or {
+                            Text = type(config.Confirm) == "string"
+                                and config.Confirm or "Continue with this action?"
+                        }
+
+                    info.Title = info.Title or name
+                    info.Callback = function(accepted)
+                        if accepted then Invoke(config) end
+                    end
+
+                    window:Confirm(info)
+                else
+                    Invoke(config)
                 end
             end)
 
@@ -1067,6 +1938,7 @@ end
                 })
             end)
 
+            RegisterComponent(tabName, name, "Button", button, {}, config)
             return button
         end
 
@@ -1122,7 +1994,7 @@ end
 
             local knob = Create("Frame", {
                 Size = UDim2.fromOffset(18, 18),
-                BackgroundColor3 = theme.Text,
+                BackgroundColor3 = theme.AccentText,
                 BorderSizePixel = 0
             }, track)
 
@@ -1158,7 +2030,7 @@ end
                 Update()
 
                 if config.Callback then
-                    config.Callback(value)
+                    Invoke(config, value)
                 end
             end
 
@@ -1168,7 +2040,7 @@ end
 
             Update()
 
-            return toggle
+            return RegisterComponent(tabName, name, "Toggle", row, toggle, config)
         end
 
 
@@ -1254,6 +2126,23 @@ function tab:Slider(name, config, maximum, default, callback)
 
     Corner(fill, 6)
 
+    local sliderKnob
+    if config.Knob ~= false then
+        sliderKnob = Create("Frame", {
+            AnchorPoint = Vector2.new(0.5, 0.5),
+            Size = UDim2.fromOffset(15, 15),
+            BackgroundColor3 = theme.Text,
+            BorderSizePixel = 0,
+            ZIndex = 2,
+            Active = false
+        }, track)
+        Corner(sliderKnob, 8)
+        Create("UIStroke", {
+            Color = theme.Accent,
+            Thickness = 1
+        }, sliderKnob)
+    end
+
     local minus = Button(
         row, "-",
         UDim2.fromOffset(26, 26),
@@ -1272,9 +2161,11 @@ function tab:Slider(name, config, maximum, default, callback)
         number.Text = string.format("%g", value)
             .. (config.Suffix or "")
 
-        fill.Size = UDim2.fromScale(
-            (value - min) / (max - min), 1
-        )
+        local alpha = (value - min) / (max - min)
+        fill.Size = UDim2.fromScale(alpha, 1)
+        if sliderKnob then
+            sliderKnob.Position = UDim2.fromScale(alpha, 0.5)
+        end
     end
 
     function slider:Get()
@@ -1282,6 +2173,10 @@ function tab:Slider(name, config, maximum, default, callback)
     end
 
     function slider:Set(newValue)
+        if type(newValue) ~= "number" or newValue ~= newValue
+            or math.abs(newValue) == math.huge then
+            return false
+        end
         newValue = Normalize(newValue)
 
         if newValue == value then
@@ -1292,7 +2187,7 @@ function tab:Slider(name, config, maximum, default, callback)
         Update()
 
         if config.Callback then
-            config.Callback(value)
+            Invoke(config, value)
         end
     end
 
@@ -1319,7 +2214,8 @@ function tab:Slider(name, config, maximum, default, callback)
     detector.DragContinue:Connect(FromPosition)
 
     track.Activated:Connect(function(input)
-        if input then
+        if input and (input.UserInputType == Enum.UserInputType.MouseButton1
+            or input.UserInputType == Enum.UserInputType.Touch) then
             FromPosition(input.Position)
         end
     end)
@@ -1334,22 +2230,35 @@ function tab:Slider(name, config, maximum, default, callback)
 
     Update()
 
-    return slider
+    return RegisterComponent(tabName, name, "Slider", row, slider, config)
 end
 
 -- DROPDOWN
 
 function tab:Dropdown(name, config, callback)
+    config = config or {}
     if not config.Options then
-        config = {
-            Options = config,
-            Callback = callback
-        }
+        config = {Options = config, Callback = callback}
     end
 
-    local items = config.Options
-    local value = config.Default or items[1]
+    local function CopyOptions(list)
+        local result = {}
+        for _, item in ipairs(list or {}) do
+            if not table.find(result, item) then
+                table.insert(result, item)
+            end
+        end
+        return result
+    end
+
+    local items = CopyOptions(config.Options)
+    local value = items[1]
+    if config.Default ~= nil and table.find(items, config.Default) then
+        value = config.Default
+    end
+
     local expanded = false
+    local choices = {}
 
     local row = Create("Frame", {
         Size = UDim2.new(1, -6, 0, 48),
@@ -1365,19 +2274,26 @@ function tab:Dropdown(name, config, callback)
         UDim2.new(1, 0, 0, 48),
         UDim2.new()
     )
+    header.TextTruncate = Enum.TextTruncate.AtEnd
 
     local dropdown = {}
 
     local function Update()
-        header.Text = name .. "  •  "
-            .. tostring(value or "Select")
+        local display = value == nil and "Select" or tostring(value)
+        header.Text = name .. "  •  " .. display
             .. (expanded and "  ^" or "  v")
 
+        for index, option in ipairs(choices) do
+            option.Visible = expanded
+            SetProperty(option, "BackgroundColor3",
+                items[index] == value and theme.Accent or theme.Sidebar)
+            SetProperty(option, "TextColor3",
+                items[index] == value and theme.AccentText or theme.Text)
+        end
+
         Animate(row, {
-            Size = UDim2.new(
-                1, -6, 0,
-                expanded and (54 + #items * 36) or 48
-            )
+            Size = UDim2.new(1, -6, 0,
+                expanded and (54 + #items * 36) or 48)
         })
     end
 
@@ -1387,7 +2303,7 @@ function tab:Dropdown(name, config, callback)
 
     function dropdown:Set(newValue)
         if not table.find(items, newValue) then
-            return
+            return false
         end
 
         local changed = value ~= newValue
@@ -1395,24 +2311,65 @@ function tab:Dropdown(name, config, callback)
         expanded = false
         Update()
 
-        if changed and config.Callback then
-            config.Callback(value)
-        end
+        if changed then Invoke(config, value) end
+        return true
     end
 
-    for index, item in ipairs(items) do
-        local option = Button(
-            row,
-            tostring(item),
-            UDim2.new(1, -16, 0, 32),
-            UDim2.fromOffset(8, 50 + (index - 1) * 36)
-        )
+    local function Rebuild()
+        for _, button in ipairs(choices) do
+            button:Destroy()
+        end
+        table.clear(choices)
 
-        SetProperty(option, "BackgroundColor3", theme.Sidebar)
+        for index, item in ipairs(items) do
+            local option = Button(
+                row, tostring(item),
+                UDim2.new(1, -16, 0, 32),
+                UDim2.fromOffset(8, 50 + (index - 1) * 36)
+            )
+            option.TextTruncate = Enum.TextTruncate.AtEnd
+            table.insert(choices, option)
 
-        option.Activated:Connect(function()
-            dropdown:Set(item)
-        end)
+            option.Activated:Connect(function()
+                dropdown:Set(item)
+            end)
+        end
+
+        Update()
+    end
+
+    function dropdown:GetOptions()
+        return table.clone(items)
+    end
+
+    function dropdown:SetOptions(newOptions, notify)
+        if type(newOptions) ~= "table" then return false end
+
+        local record = recordByRow[row]
+        local wasDisabled = record and not record.Enabled
+
+        if wasDisabled then SetComponentEnabled(record, true) end
+
+        local previous = value
+        items = CopyOptions(newOptions)
+        if value == nil or not table.find(items, value) then
+            value = items[1]
+        end
+
+        config.Options = items
+        expanded = false
+        Rebuild()
+
+        if record then
+            record.Search = BuildSearchText(name, config)
+            if wasDisabled then SetComponentEnabled(record, false) end
+            QueueFilter()
+        end
+
+        if notify ~= false and previous ~= value then
+            Invoke(config, value)
+        end
+        return true
     end
 
     header.Activated:Connect(function()
@@ -1420,9 +2377,8 @@ function tab:Dropdown(name, config, callback)
         Update()
     end)
 
-    Update()
-
-    return dropdown
+    Rebuild()
+    return RegisterComponent(tabName, name, "Dropdown", row, dropdown, config)
 end
 
 -- TEXT INPUT
@@ -1466,6 +2422,14 @@ function tab:Input(name, config, callback)
     Corner(box, 6)
 
     local input = {}
+    local committed = box.Text
+
+    local function Commit()
+        if box.Text ~= committed then
+            committed = box.Text
+            Invoke(config, committed)
+        end
+    end
 
     function input:Get()
         return box.Text
@@ -1473,34 +2437,67 @@ function tab:Input(name, config, callback)
 
     function input:Set(text)
         box.Text = tostring(text)
+        Commit()
+        return true
+    end
 
-        if config.Callback then
-            config.Callback(box.Text)
-        end
+    if config.Live == true then
+        box:GetPropertyChangedSignal("Text"):Connect(Commit)
     end
 
     box.FocusLost:Connect(function(enterPressed)
-        if config.EnterOnly and not enterPressed then
-            return
-        end
-
-        if config.Callback then
-            config.Callback(box.Text)
-        end
+        if config.EnterOnly and not enterPressed then return end
+        Commit()
     end)
 
-    return input
+    return RegisterComponent(tabName, name, "Input", row, input, config)
 end
 
 
         -- MULTI-SELECT DROPDOWN
 
-        function tab:MultiDropdown(name, config)
+        function tab:MultiDropdown(name, config, callback)
             config = config or {}
-            local items = config.Options or {}
+            if not config.Options then
+                config = {Options = config, Callback = callback}
+            end
+
+            local function CopyOptions(list)
+                local result = {}
+                for _, item in ipairs(list or {}) do
+                    if not table.find(result, item) then
+                        table.insert(result, item)
+                    end
+                end
+                return result
+            end
+
+            local items = CopyOptions(config.Options)
             local selected = {}
-            local buttons = {}
+            local choices = {}
             local expanded = false
+
+            local function FilterSelection(values)
+                local result = {}
+                if type(values) ~= "table" then return result end
+
+                for _, item in ipairs(items) do
+                    if table.find(values, item) then
+                        table.insert(result, item)
+                    end
+                end
+                return result
+            end
+
+            local function Equal(a, b)
+                if #a ~= #b then return false end
+                for index, item in ipairs(a) do
+                    if item ~= b[index] then return false end
+                end
+                return true
+            end
+
+            selected = FilterSelection(config.Default or {})
 
             local row = Create("Frame", {
                 Size = UDim2.new(1, -6, 0, 48),
@@ -1516,6 +2513,7 @@ end
                 UDim2.new(1, 0, 0, 48),
                 UDim2.new()
             )
+            header.TextTruncate = Enum.TextTruncate.AtEnd
 
             local dropdown = {}
 
@@ -1524,12 +2522,15 @@ end
                     .. #selected .. " selected"
                     .. (expanded and "  ^" or "  v")
 
-                for item, button in pairs(buttons) do
+                for index, button in ipairs(choices) do
+                    local item = items[index]
                     local active = table.find(selected, item) ~= nil
 
                     button.Visible = expanded
                     SetProperty(button, "BackgroundColor3",
                         active and theme.Accent or theme.Sidebar)
+                    SetProperty(button, "TextColor3",
+                        active and theme.AccentText or theme.Text)
 
                     button.Text = (active and "✓  " or "")
                         .. tostring(item)
@@ -1537,8 +2538,7 @@ end
 
                 Animate(row, {
                     Size = UDim2.new(1, -6, 0,
-                        expanded and (54 + #items * 36) or 48
-                    )
+                        expanded and (54 + #items * 36) or 48)
                 })
             end
 
@@ -1547,56 +2547,78 @@ end
             end
 
             function dropdown:Set(values)
-                selected = {}
+                if type(values) ~= "table" then return false end
+                local updated = FilterSelection(values)
+                local changed = not Equal(selected, updated)
+                selected = updated
+                Update()
 
-                for _, item in ipairs(items) do
-                    if table.find(values, item)
-                        and not table.find(selected, item) then
-                        table.insert(selected, item)
-                    end
+                if changed then
+                    Invoke(config, self:Get())
+                end
+                return true
+            end
+
+            local function Rebuild()
+                for _, button in ipairs(choices) do
+                    button:Destroy()
+                end
+                table.clear(choices)
+
+                for index, item in ipairs(items) do
+                    local button = Button(
+                        row, tostring(item),
+                        UDim2.new(1, -16, 0, 32),
+                        UDim2.fromOffset(8, 50 + (index - 1) * 36)
+                    )
+                    button.TextTruncate = Enum.TextTruncate.AtEnd
+                    table.insert(choices, button)
+
+                    button.Activated:Connect(function()
+                        local newSelection = table.clone(selected)
+                        local position = table.find(newSelection, item)
+                        if position then
+                            table.remove(newSelection, position)
+                        else
+                            table.insert(newSelection, item)
+                        end
+
+                        dropdown:Set(newSelection)
+                    end)
                 end
 
                 Update()
-
-                if config.Callback then
-                    config.Callback(self:Get())
-                end
             end
 
-            for _, item in ipairs(items) do
-                if table.find(config.Default or {}, item)
-                    and not table.find(selected, item) then
-                    table.insert(selected, item)
-                end
+            function dropdown:GetOptions()
+                return table.clone(items)
             end
 
-            for index, item in ipairs(items) do
-                local button = Button(
-                    row,
-                    tostring(item),
-                    UDim2.new(1, -16, 0, 32),
-                    UDim2.fromOffset(
-                        8, 50 + (index - 1) * 36
-                    )
-                )
+            function dropdown:SetOptions(newOptions, notify)
+                if type(newOptions) ~= "table" then return false end
 
-                buttons[item] = button
+                local record = recordByRow[row]
+                local wasDisabled = record and not record.Enabled
+                if wasDisabled then SetComponentEnabled(record, true) end
 
-                button.Activated:Connect(function()
-                    local index = table.find(selected, item)
+                local previous = selected
+                items = CopyOptions(newOptions)
+                selected = FilterSelection(previous)
+                config.Options = items
+                expanded = false
 
-                    if index then
-                        table.remove(selected, index)
-                    else
-                        table.insert(selected, item)
-                    end
+                Rebuild()
 
-                    Update()
+                if record then
+                    record.Search = BuildSearchText(name, config)
+                    if wasDisabled then SetComponentEnabled(record, false) end
+                    QueueFilter()
+                end
 
-                    if config.Callback then
-                        config.Callback(dropdown:Get())
-                    end
-                end)
+                if notify ~= false and not Equal(previous, selected) then
+                    Invoke(config, self:Get())
+                end
+                return true
             end
 
             header.Activated:Connect(function()
@@ -1604,9 +2626,8 @@ end
                 Update()
             end)
 
-            Update()
-
-            return dropdown
+            Rebuild()
+            return RegisterComponent(tabName, name, "MultiDropdown", row, dropdown, config)
         end
 
         -- HSV COLOR PICKER
@@ -1817,7 +2838,7 @@ end
                 Render()
 
                 if changed and config.Callback then
-                    config.Callback(color)
+                    Invoke(config, color)
                 end
             end
 
@@ -1837,7 +2858,7 @@ end
                 Render()
 
                 if changed and config.Callback then
-                    config.Callback(color)
+                    Invoke(config, color)
                 end
 
                 return true
@@ -1928,7 +2949,7 @@ end
             end)
 
             Render()
-            return picker
+            return RegisterComponent(tabName, name, "ColorPicker", row, picker, config)
         end
 
         -- PARAGRAPH / INFORMATION CARD
@@ -1967,7 +2988,234 @@ end
             body.AutomaticSize = Enum.AutomaticSize.Y
             SetProperty(body, "TextColor3", theme.Muted)
 
+            RegisterComponent(tabName, name, "Paragraph", card, {}, {Description = text})
             return card
+        end
+
+        -- SEGMENTED SELECTOR
+
+        function tab:Segmented(name, config, callback)
+            config = config or {}
+            if not config.Options then
+                config = {Options = config, Callback = callback}
+            end
+
+            local items = {}
+            for _, item in ipairs(config.Options or {}) do
+                if not table.find(items, item) then table.insert(items, item) end
+            end
+
+            local value = items[1]
+            if config.Default ~= nil and table.find(items, config.Default) then
+                value = config.Default
+            end
+
+            local lineCount = math.max(1, math.ceil(#items / 4))
+            local row = Create("Frame", {
+                Size = UDim2.new(1, -6, 0, 42 + lineCount * 36),
+                BackgroundColor3 = theme.Surface,
+                BorderSizePixel = 0
+            }, page)
+            Corner(row, 8)
+
+            local label = Label(row, name,
+                UDim2.new(1, -24, 0, 30),
+                UDim2.fromOffset(12, 2))
+            label.TextTruncate = Enum.TextTruncate.AtEnd
+
+            local buttons = {}
+            local selector = {}
+
+            local function Update()
+                for index, button in ipairs(buttons) do
+                    Animate(button, {
+                        BackgroundColor3 =
+                            items[index] == value and theme.Accent or theme.Sidebar,
+                        TextColor3 = items[index] == value
+                            and theme.AccentText or theme.Text
+                    }, 0.16)
+                end
+            end
+
+            function selector:Get()
+                return value
+            end
+
+            function selector:Set(newValue)
+                if not table.find(items, newValue) then return false end
+
+                if value ~= newValue then
+                    value = newValue
+                    Update()
+                    Invoke(config, value)
+                end
+
+                return true
+            end
+
+            function selector:GetOptions()
+                return table.clone(items)
+            end
+
+            for line = 1, lineCount do
+                local first = (line - 1) * 4 + 1
+                local count = math.min(4, #items - first + 1)
+
+                if count <= 0 then
+                    local empty = Label(row, "No options available",
+                        UDim2.new(1, -24, 0, 30),
+                        UDim2.fromOffset(12, 36))
+                    SetProperty(empty, "TextColor3", theme.Muted)
+                    continue
+                end
+
+                local group = Create("Frame", {
+                    Position = UDim2.fromOffset(12, 36 + (line - 1) * 36),
+                    Size = UDim2.new(1, -24, 0, 30),
+                    BackgroundTransparency = 1
+                }, row)
+
+                Create("UIListLayout", {
+                    FillDirection = Enum.FillDirection.Horizontal,
+                    SortOrder = Enum.SortOrder.LayoutOrder,
+                    Padding = UDim.new(0, 6)
+                }, group)
+
+                for index = first, first + count - 1 do
+                    local item = items[index]
+                    local option = Button(group, tostring(item),
+                        UDim2.new(1 / count, -6 * (count - 1) / count, 1, 0),
+                        UDim2.new())
+                    option.TextSize = 12
+                    option.TextTruncate = Enum.TextTruncate.AtEnd
+                    table.insert(buttons, option)
+
+                    option.Activated:Connect(function()
+                        selector:Set(item)
+                    end)
+                end
+            end
+
+            Update()
+            return RegisterComponent(tabName, name, "Segmented", row, selector, config)
+        end
+
+        -- PROGRESS / STATUS BAR
+
+        function tab:Progress(name, config)
+            if type(config) ~= "table" then
+                config = {Default = config or 0}
+            end
+
+            local minimum = tonumber(config.Min) or 0
+            local maximum = tonumber(config.Max) or 100
+            assert(maximum > minimum, "Progress Max must exceed Min")
+
+            local value = math.clamp(tonumber(config.Default) or minimum,
+                minimum, maximum)
+
+            local row = Create("Frame", {
+                Size = UDim2.new(1, -6, 0, 64),
+                BackgroundColor3 = theme.Surface,
+                BorderSizePixel = 0
+            }, page)
+            Corner(row, 8)
+
+            local label = Label(row, name,
+                UDim2.new(0.7, 0, 0, 30), UDim2.fromOffset(12, 4))
+            label.TextTruncate = Enum.TextTruncate.AtEnd
+
+            local number = Label(row, "",
+                UDim2.new(0.3, -12, 0, 30), UDim2.new(0.7, 0, 0, 4))
+            number.TextXAlignment = Enum.TextXAlignment.Right
+
+            local track = Create("Frame", {
+                Position = UDim2.fromOffset(12, 42),
+                Size = UDim2.new(1, -24, 0, 9),
+                BackgroundColor3 = theme.Border,
+                BorderSizePixel = 0,
+                ClipsDescendants = true
+            }, row)
+            Corner(track, 5)
+
+            local progressFill = Create("Frame", {
+                Size = UDim2.fromScale(0, 1),
+                BackgroundColor3 = config.Color or theme.Accent,
+                BorderSizePixel = 0
+            }, track)
+            Corner(progressFill, 5)
+
+            local progress = {}
+
+            local function Update(animated)
+                local alpha = (value - minimum) / (maximum - minimum)
+
+                number.Text = config.ShowPercent ~= false
+                    and (math.floor(alpha * 100 + 0.5) .. "%")
+                    or (string.format("%g", value) .. (config.Suffix or ""))
+
+                local size = UDim2.fromScale(alpha, 1)
+                if animated then
+                    Animate(progressFill, {Size = size}, 0.2)
+                else
+                    progressFill.Size = size
+                end
+            end
+
+            function progress:Get()
+                return value
+            end
+
+            function progress:Set(newValue, animated)
+                if type(newValue) ~= "number" or newValue ~= newValue
+                    or math.abs(newValue) == math.huge then return false end
+
+                newValue = math.clamp(newValue, minimum, maximum)
+                if value == newValue then return true end
+
+                value = newValue
+                Update(animated ~= false and config.Animated ~= false)
+                Invoke(config, value)
+                return true
+            end
+
+            function progress:SetColor(color)
+                if color ~= nil and typeof(color) ~= "Color3" then return false end
+                SetProperty(progressFill, "BackgroundColor3", color or theme.Accent)
+                return true
+            end
+
+            if config.Save == nil then config.Save = false end
+
+            Update(false)
+            return RegisterComponent(tabName, name, "Progress", row, progress, config)
+        end
+
+        -- DIVIDER
+
+        function tab:Divider(text)
+            local row = Create("Frame", {
+                Size = UDim2.new(1, -6, 0, text and 24 or 8),
+                BackgroundTransparency = 1
+            }, page)
+
+            if text then
+                local caption = Label(row, tostring(text),
+                    UDim2.new(1, -24, 0, 18),
+                    UDim2.fromOffset(4, 0))
+                caption.Font = Enum.Font.GothamMedium
+                caption.TextSize = 11
+                SetProperty(caption, "TextColor3", theme.Muted)
+            end
+
+            Create("Frame", {
+                Position = UDim2.new(0, 4, 1, -3),
+                Size = UDim2.new(1, -8, 0, 1),
+                BackgroundColor3 = theme.Border,
+                BorderSizePixel = 0
+            }, row)
+
+            return row
         end
 
         return tab
