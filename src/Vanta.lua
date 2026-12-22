@@ -1,11 +1,11 @@
--- VantaUI v0.3.0
+-- VantaUI v0.4.0
 
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 
 local Vanta = {}
 
-Vanta.Version = "0.3.0"
+Vanta.Version = "0.4.0"
 
 Vanta.Themes = {
     Dark = {
@@ -39,6 +39,33 @@ Vanta:RegisterTheme("Midnight", {
 Vanta:RegisterTheme("Crimson", {
     Accent = Color3.fromRGB(235, 65, 85)
 })
+
+Vanta:RegisterTheme("Light", {
+    Background = Color3.fromRGB(242, 244, 248),
+    Sidebar = Color3.fromRGB(231, 235, 243),
+    Surface = Color3.fromRGB(255, 255, 255),
+    Border = Color3.fromRGB(211, 218, 230),
+    Text = Color3.fromRGB(30, 36, 48),
+    Muted = Color3.fromRGB(99, 109, 125),
+    Accent = Color3.fromRGB(93, 123, 230)
+})
+
+Vanta:RegisterTheme("Obsidian", {
+    Background = Color3.fromRGB(12, 12, 14),
+    Sidebar = Color3.fromRGB(18, 18, 21),
+    Surface = Color3.fromRGB(25, 25, 29),
+    Border = Color3.fromRGB(40, 40, 46),
+    Accent = Color3.fromRGB(120, 190, 170)
+})
+
+function Vanta:GetThemes()
+    local names = {}
+    for name in pairs(self.Themes) do
+        table.insert(names, name)
+    end
+    table.sort(names)
+    return names
+end
 
 local function Create(class, properties, parent)
     local object = Instance.new(class)
@@ -89,13 +116,146 @@ function Vanta:Window(options)
 
     options = options or {}
 
-    local theme = table.clone(
-        self.Themes[options.Theme or "Dark"]
-        or self.Themes.Dark
-    )
+    local library = self
+    local themeName = options.Theme or "Dark"
+    if not library.Themes[themeName] then
+        themeName = "Dark"
+    end
 
-    if options.Accent then
-        theme.Accent = options.Accent
+    local accentOverride = options.Accent
+    local palette = table.clone(library.Themes[themeName])
+
+    if accentOverride then
+        palette.Accent = accentOverride
+    end
+
+    -- Tokens identify theme roles rather than comparing colors.
+    -- This keeps stateful components correctly themed after changes.
+    local theme = {}
+    for key in pairs(library.Themes.Dark) do
+        theme[key] = {VantaThemeKey = key}
+    end
+
+    local BaseCreate = Create
+    local BaseAnimate = Animate
+    local bindings = setmetatable({}, {__mode = "k"})
+    local colorTweens = setmetatable({}, {__mode = "k"})
+
+    local function Resolve(object, property, value)
+        if type(value) == "table" and value.VantaThemeKey then
+            bindings[object] = bindings[object] or {}
+            bindings[object][property] = value.VantaThemeKey
+            return palette[value.VantaThemeKey]
+        end
+
+        if bindings[object] then
+            bindings[object][property] = nil
+        end
+        return value
+    end
+
+    local function SetProperty(object, property, value)
+        object[property] = Resolve(object, property, value)
+    end
+
+    local function Create(class, properties, parent)
+        local resolved = {}
+
+        for key, value in pairs(properties) do
+            if type(value) == "table" and value.VantaThemeKey then
+                resolved[key] = palette[value.VantaThemeKey]
+            else
+                resolved[key] = value
+            end
+        end
+
+        local object = BaseCreate(class, resolved, parent)
+
+        for key, value in pairs(properties) do
+            if type(value) == "table" and value.VantaThemeKey then
+                Resolve(object, key, value)
+            end
+        end
+
+        return object
+    end
+
+    local function CancelColorTween(object)
+        local oldTween = colorTweens[object]
+        if oldTween then
+            colorTweens[object] = nil
+            oldTween:Cancel()
+        end
+    end
+
+    local function Animate(object, properties, duration)
+        local resolved = {}
+        local hasThemeColor = false
+
+        for property, value in pairs(properties) do
+            if type(value) == "table" and value.VantaThemeKey then
+                hasThemeColor = true
+            end
+            resolved[property] = Resolve(object, property, value)
+        end
+
+        if not hasThemeColor then
+            BaseAnimate(object, resolved, duration)
+            return
+        end
+
+        CancelColorTween(object)
+
+        local tween = TweenService:Create(
+            object,
+            TweenInfo.new(
+                duration or 0.2,
+                Enum.EasingStyle.Quart,
+                Enum.EasingDirection.Out
+            ),
+            resolved
+        )
+
+        colorTweens[object] = tween
+
+        tween.Completed:Once(function()
+            if colorTweens[object] == tween then
+                colorTweens[object] = nil
+            end
+        end)
+
+        tween:Play()
+    end
+
+    local function RefreshTheme(animated)
+        palette = table.clone(library.Themes[themeName])
+        if accentOverride then
+            palette.Accent = accentOverride
+        end
+
+        for object, properties in pairs(bindings) do
+            if object.Parent then
+                CancelColorTween(object)
+
+                if animated then
+                    local goals = {}
+                    for property, key in pairs(properties) do
+                        goals[property] = theme[key]
+                    end
+
+                    if next(goals) then
+                        Animate(object, goals, 0.22)
+                    end
+                else
+                    for property, key in pairs(properties) do
+                        object[property] = palette[key]
+                    end
+                end
+            else
+                CancelColorTween(object)
+                bindings[object] = nil
+            end
+        end
     end
 
     local gui = Create("ScreenGui", {
@@ -232,6 +392,31 @@ end)
     local window = {}
     local tabs = {}
 
+    function window:GetTheme()
+        return themeName
+    end
+
+    function window:SetTheme(name, animated)
+        if not library.Themes[name] then
+            return false
+        end
+
+        themeName = name
+        RefreshTheme(animated ~= false)
+        return true
+    end
+
+    function window:GetAccent()
+        return palette.Accent
+    end
+
+    function window:SetAccent(color, animated)
+        assert(color == nil or typeof(color) == "Color3",
+            "Accent must be a Color3 or nil")
+        accentOverride = color
+        RefreshTheme(animated == true)
+    end
+
     local minimized = false
 local expandedSize = main.Size
 
@@ -321,7 +506,7 @@ function window:Notify(config)
         UDim2.fromOffset(14, 4)
     )
 
-    heading.TextColor3 = color
+    SetProperty(heading, "TextColor3", color)
     heading.Font = Enum.Font.GothamBold
 
     local message = Label(
@@ -332,7 +517,7 @@ function window:Notify(config)
     )
 
     message.TextWrapped = true
-    message.TextColor3 = theme.Muted
+    SetProperty(message, "TextColor3", theme.Muted)
 
     local dismiss = Button(
         card, "×",
@@ -633,7 +818,7 @@ end
 function tab:Section(text)
     local section = self:Label(text)
     section.Font = Enum.Font.GothamBold
-    section.TextColor3 = theme.Muted
+    SetProperty(section, "TextColor3", theme.Muted)
     section.TextSize = 12
     return section
 end
@@ -700,7 +885,7 @@ function tab:Slider(name, config, maximum, default, callback)
         UDim2.fromOffset(44, 48)
     )
 
-    track.BackgroundColor3 = theme.Border
+    SetProperty(track, "BackgroundColor3", theme.Border)
     track.Selectable = false
 
     local fill = Create("Frame", {
@@ -864,7 +1049,7 @@ function tab:Dropdown(name, config, callback)
             UDim2.fromOffset(8, 50 + (index - 1) * 36)
         )
 
-        option.BackgroundColor3 = theme.Sidebar
+        SetProperty(option, "BackgroundColor3", theme.Sidebar)
 
         option.Activated:Connect(function()
             dropdown:Set(item)
@@ -984,9 +1169,8 @@ end
                     local active = table.find(selected, item) ~= nil
 
                     button.Visible = expanded
-                    button.BackgroundColor3 = active
-                        and theme.Accent
-                        or theme.Sidebar
+                    SetProperty(button, "BackgroundColor3",
+                        active and theme.Accent or theme.Sidebar)
 
                     button.Text = (active and "✓  " or "")
                         .. tostring(item)
@@ -1064,6 +1248,309 @@ end
             Update()
 
             return dropdown
+        end
+
+        -- HSV COLOR PICKER
+
+        function tab:ColorPicker(name, config, callback)
+            if type(config) ~= "table" then
+                config = {
+                    Default = config,
+                    Callback = callback
+                }
+            end
+
+            local function ParseColor(value)
+                if typeof(value) == "Color3" then
+                    return value
+                end
+
+                if type(value) == "string" then
+                    local hex = value:gsub("^#", "")
+                    if hex:match("^%x%x%x%x%x%x$") then
+                        return Color3.fromHex(hex)
+                    end
+                end
+
+                return nil
+            end
+
+            local color = ParseColor(config.Default) or palette.Accent
+            local hue, saturation, brightness = color:ToHSV()
+            local expanded = false
+
+            local row = Create("Frame", {
+                Size = UDim2.new(1, -6, 0, 48),
+                BackgroundColor3 = theme.Surface,
+                BorderSizePixel = 0,
+                ClipsDescendants = true
+            }, page)
+
+            Corner(row, 8)
+
+            local header = Button(
+                row, "",
+                UDim2.new(1, 0, 0, 48),
+                UDim2.new()
+            )
+
+            local titleLabel = Label(
+                header, name,
+                UDim2.new(1, -116, 1, 0),
+                UDim2.fromOffset(12, 0)
+            )
+
+            titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+
+            local hexLabel = Label(
+                header, "",
+                UDim2.fromOffset(72, 48),
+                UDim2.new(1, -112, 0, 0)
+            )
+
+            hexLabel.TextSize = 12
+            hexLabel.TextXAlignment = Enum.TextXAlignment.Right
+
+            local swatch = Create("Frame", {
+                Position = UDim2.new(1, -34, 0, 13),
+                Size = UDim2.fromOffset(22, 22),
+                BackgroundColor3 = color,
+                BorderSizePixel = 0
+            }, header)
+
+            Corner(swatch, 6)
+
+            local panel = Create("Frame", {
+                Position = UDim2.fromOffset(0, 48),
+                Size = UDim2.new(1, 0, 0, 194),
+                BackgroundTransparency = 1,
+                Visible = false
+            }, row)
+
+            local plane = Button(
+                panel, "",
+                UDim2.new(1, -24, 0, 112),
+                UDim2.fromOffset(12, 8)
+            )
+
+            plane.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
+            plane.Selectable = false
+
+            local whiteLayer = Create("Frame", {
+                Size = UDim2.fromScale(1, 1),
+                BackgroundColor3 = Color3.new(1, 1, 1),
+                BorderSizePixel = 0,
+                Active = false
+            }, plane)
+
+            Corner(whiteLayer, 7)
+            Create("UIGradient", {
+                Transparency = NumberSequence.new({
+                    NumberSequenceKeypoint.new(0, 0),
+                    NumberSequenceKeypoint.new(1, 1)
+                })
+            }, whiteLayer)
+
+            local blackLayer = Create("Frame", {
+                Size = UDim2.fromScale(1, 1),
+                BackgroundColor3 = Color3.new(0, 0, 0),
+                BorderSizePixel = 0,
+                Active = false,
+                ZIndex = 2
+            }, plane)
+
+            Corner(blackLayer, 7)
+            Create("UIGradient", {
+                Rotation = 90,
+                Transparency = NumberSequence.new({
+                    NumberSequenceKeypoint.new(0, 1),
+                    NumberSequenceKeypoint.new(1, 0)
+                })
+            }, blackLayer)
+
+            local svMarker = Create("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Size = UDim2.fromOffset(14, 14),
+                BackgroundColor3 = color,
+                BorderSizePixel = 0,
+                Active = false,
+                ZIndex = 3
+            }, plane)
+
+            Corner(svMarker, 7)
+            Create("UIStroke", {
+                Thickness = 2,
+                Color = Color3.new(1, 1, 1)
+            }, svMarker)
+
+            local hueBar = Button(
+                panel, "",
+                UDim2.new(1, -24, 0, 16),
+                UDim2.fromOffset(12, 130)
+            )
+
+            hueBar.BackgroundColor3 = Color3.new(1, 1, 1)
+            hueBar.Selectable = false
+
+            local hueColors = {}
+            for index = 0, 6 do
+                table.insert(hueColors, ColorSequenceKeypoint.new(
+                    index / 6,
+                    Color3.fromHSV(index / 6, 1, 1)
+                ))
+            end
+
+            Create("UIGradient", {
+                Color = ColorSequence.new(hueColors)
+            }, hueBar)
+
+            local hueMarker = Create("Frame", {
+                AnchorPoint = Vector2.new(0.5, 0.5),
+                Size = UDim2.fromOffset(8, 22),
+                BackgroundColor3 = Color3.new(1, 1, 1),
+                BorderSizePixel = 0,
+                Active = false,
+                ZIndex = 2
+            }, hueBar)
+
+            Corner(hueMarker, 3)
+            Create("UIStroke", {
+                Thickness = 1,
+                Color = Color3.fromRGB(45, 45, 45)
+            }, hueMarker)
+
+            local hex = Create("TextBox", {
+                Text = "",
+                PlaceholderText = "#RRGGBB",
+                TextColor3 = theme.Text,
+                PlaceholderColor3 = theme.Muted,
+                BackgroundColor3 = theme.Sidebar,
+                Font = Enum.Font.GothamMedium,
+                TextSize = 13,
+                ClearTextOnFocus = false,
+                BorderSizePixel = 0,
+                Size = UDim2.new(1, -24, 0, 30),
+                Position = UDim2.fromOffset(12, 156)
+            }, panel)
+
+            Corner(hex, 6)
+
+            local picker = {}
+
+            local function Render()
+                plane.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
+                svMarker.Position = UDim2.fromScale(
+                    saturation, 1 - brightness
+                )
+                svMarker.BackgroundColor3 = color
+                hueMarker.Position = UDim2.fromScale(hue, 0.5)
+                swatch.BackgroundColor3 = color
+                hexLabel.Text = "#" .. color:ToHex():upper()
+                hex.Text = hexLabel.Text
+            end
+
+            local function Update()
+                local newColor = Color3.fromHSV(
+                    hue, saturation, brightness
+                )
+                local changed = newColor ~= color
+                color = newColor
+                Render()
+
+                if changed and config.Callback then
+                    config.Callback(color)
+                end
+            end
+
+            function picker:Get()
+                return color
+            end
+
+            function picker:Set(value)
+                local parsed = ParseColor(value)
+                if not parsed then
+                    return false
+                end
+
+                hue, saturation, brightness = parsed:ToHSV()
+                local changed = parsed ~= color
+                color = parsed
+                Render()
+
+                if changed and config.Callback then
+                    config.Callback(color)
+                end
+
+                return true
+            end
+
+            local function BindPointer(target, handler)
+                local detector = Create("UIDragDetector", {
+                    ResponseStyle =
+                        Enum.UIDragDetectorResponseStyle.CustomOffset
+                }, target)
+
+                detector.DragStart:Connect(handler)
+                detector.DragContinue:Connect(handler)
+
+                target.Activated:Connect(function(input)
+                    if input and (
+                        input.UserInputType == Enum.UserInputType.MouseButton1
+                        or input.UserInputType == Enum.UserInputType.Touch
+                    ) then
+                        handler(input.Position)
+                    end
+                end)
+            end
+
+            BindPointer(plane, function(position)
+                local size = plane.AbsoluteSize
+                if size.X <= 0 or size.Y <= 0 then return end
+
+                local point = plane.AbsolutePosition
+                saturation = math.clamp(
+                    (position.X - point.X) / size.X,
+                    0, 1
+                )
+                brightness = 1 - math.clamp(
+                    (position.Y - point.Y) / size.Y,
+                    0, 1
+                )
+
+                Update()
+            end)
+
+            BindPointer(hueBar, function(position)
+                local width = hueBar.AbsoluteSize.X
+                if width <= 0 then return end
+
+                hue = math.clamp(
+                    (position.X - hueBar.AbsolutePosition.X) / width,
+                    0, 1
+                )
+
+                Update()
+            end)
+
+            hex.FocusLost:Connect(function()
+                if not picker:Set(hex.Text) then
+                    Render()
+                end
+            end)
+
+            header.Activated:Connect(function()
+                expanded = not expanded
+                panel.Visible = expanded
+                Animate(row, {
+                    Size = UDim2.new(
+                        1, -6, 0,
+                        expanded and 242 or 48
+                    )
+                })
+            end)
+
+            Render()
+            return picker
         end
 
         return tab
