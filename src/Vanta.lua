@@ -1,11 +1,11 @@
--- VantaUI v0.4.0
+-- VantaUI v0.5.0
 
 local Players = game:GetService("Players")
 local TweenService = game:GetService("TweenService")
 
 local Vanta = {}
 
-Vanta.Version = "0.4.0"
+Vanta.Version = "0.5.0"
 
 Vanta.Themes = {
     Dark = {
@@ -264,10 +264,21 @@ function Vanta:Window(options)
         ZIndexBehavior = Enum.ZIndexBehavior.Sibling
     }, Players.LocalPlayer:WaitForChild("PlayerGui"))
 
+    local maxWindowSize = options.MaxSize
+        or Vector2.new(960, 680)
+    local minWindowSize = options.MinSize
+        or Vector2.new(340, 220)
+
+    local initialLimit = options.Size and maxWindowSize
+        or Vector2.new(
+            math.min(maxWindowSize.X, 640),
+            math.min(maxWindowSize.Y, 420)
+        )
+
     local main = Create("Frame", {
         AnchorPoint = Vector2.new(0.5, 0.5),
         Position = UDim2.fromScale(0.5, 0.5),
-        Size = UDim2.new(0.92, 0, 0.75, 0),
+        Size = options.Size or UDim2.new(0.92, 0, 0.75, 0),
         BackgroundColor3 = theme.Background,
         BorderSizePixel = 0,
         ClipsDescendants = true
@@ -275,8 +286,8 @@ function Vanta:Window(options)
 
     Corner(main, 12)
 
-    Create("UISizeConstraint", {
-        MaxSize = Vector2.new(640, 420)
+    local sizeConstraint = Create("UISizeConstraint", {
+        MaxSize = initialLimit
     }, main)
 
     Create("UIStroke", {
@@ -379,7 +390,8 @@ end)
 
     local content = Create("Frame", {
         Position = UDim2.fromOffset(150, 52),
-        Size = UDim2.new(1, -160, 1, -62),
+        Size = UDim2.new(1, options.Resizable and -168 or -160,
+            1, options.Resizable and -70 or -62),
         BackgroundTransparency = 1
     }, main)
 
@@ -417,38 +429,350 @@ end)
         RefreshTheme(animated == true)
     end
 
+    -- WINDOW MINIMIZATION, TOP DOCK, AND RESIZING
+
     local minimized = false
-local expandedSize = main.Size
+    local expandedSize = main.Size
+    local expandedPosition = main.Position
+    local fullyExpanded = true
+    local transitionId = 0
+    local geometryTween
 
-local minimize = Button(
-    main,
-    "−",
-    UDim2.fromOffset(32, 30),
-    UDim2.new(1, -80, 0, 11)
-)
+    local useDock = options.DockOnMinimize == true
+        or options.MinimizeMode == "Dock"
 
-function window:SetMinimized(state)
-    minimized = state == true
+    local dockWidth = math.clamp(
+        tonumber(options.DockWidth) or 244, 180, 380
+    )
+    local dockHeight = 36
+    local dockOffset = math.max(
+        4, tonumber(options.DockOffset) or 8
+    )
 
-    sidebar.Visible = not minimized
-    content.Visible = not minimized
+    local minimize = Button(
+        main, "−",
+        UDim2.fromOffset(32, 30),
+        UDim2.new(1, -80, 0, 11)
+    )
 
-    minimize.Text = minimized and "+" or "−"
+    local dock = Create("CanvasGroup", {
+        AnchorPoint = Vector2.new(0.5, 0),
+        Position = UDim2.new(0.5, 0, 0, dockOffset),
+        Size = UDim2.fromOffset(dockWidth, dockHeight),
+        BackgroundColor3 = theme.Sidebar,
+        BorderSizePixel = 0,
+        GroupTransparency = 1,
+        Visible = false,
+        ZIndex = 20
+    }, gui)
 
-    Animate(main, {
-        Size = minimized
-            and UDim2.new(
-                expandedSize.X.Scale,
-                expandedSize.X.Offset,
-                0, 52
+    Corner(dock, dockHeight / 2)
+    Create("UIStroke", {
+        Color = theme.Border,
+        Thickness = 1
+    }, dock)
+
+    local dockScale = Create("UIScale", {
+        Scale = 1
+    }, dock)
+
+    local dockButton = Button(
+        dock, "",
+        UDim2.fromScale(1, 1),
+        UDim2.new()
+    )
+    dockButton.BackgroundTransparency = 1
+
+    local dockMark = Create("Frame", {
+        Position = UDim2.fromOffset(8, 8),
+        Size = UDim2.fromOffset(20, 20),
+        BackgroundColor3 = theme.Accent,
+        BorderSizePixel = 0
+    }, dockButton)
+
+    Corner(dockMark, 7)
+
+    local dockSymbol = Label(
+        dockMark,
+        tostring(options.DockIcon or "V"),
+        UDim2.fromScale(1, 1),
+        UDim2.new()
+    )
+
+    dockSymbol.Font = Enum.Font.GothamBold
+    dockSymbol.TextSize = 12
+    dockSymbol.TextXAlignment = Enum.TextXAlignment.Center
+    SetProperty(dockSymbol, "TextColor3", Color3.new(1, 1, 1))
+
+    local dockTitle = Label(
+        dockButton,
+        tostring(options.DockTitle or options.Title or "VantaUI"),
+        UDim2.new(1, -112, 1, 0),
+        UDim2.fromOffset(36, 0)
+    )
+
+    dockTitle.TextSize = 12
+    dockTitle.Font = Enum.Font.GothamBold
+    dockTitle.TextTruncate = Enum.TextTruncate.AtEnd
+
+    local dockStatus = Label(
+        dockButton,
+        tostring(options.DockStatus or "OPEN"),
+        UDim2.fromOffset(66, dockHeight),
+        UDim2.new(1, -74, 0, 0)
+    )
+
+    dockStatus.TextSize = 10
+    dockStatus.TextTruncate = Enum.TextTruncate.AtEnd
+    dockStatus.TextXAlignment = Enum.TextXAlignment.Right
+    SetProperty(dockStatus, "TextColor3", theme.Muted)
+
+    function window:SetDockStatus(text)
+        dockStatus.Text = tostring(text or "")
+    end
+
+    function window:SetDockTitle(text)
+        dockTitle.Text = tostring(text or "VantaUI")
+    end
+
+    function window:GetMinimized()
+        return minimized
+    end
+
+    local resizeGrip
+
+    local function SetChrome(visible)
+        title.Visible = visible
+        minimize.Visible = visible
+        close.Visible = visible
+        sidebar.Visible = visible
+        content.Visible = visible
+        if resizeGrip then
+            resizeGrip.Visible = visible
+        end
+    end
+
+    local function TweenGeometry(goal, duration)
+        if geometryTween then
+            geometryTween:Cancel()
+        end
+
+        geometryTween = TweenService:Create(
+            main,
+            TweenInfo.new(
+                duration, Enum.EasingStyle.Quart,
+                Enum.EasingDirection.Out
+            ),
+            goal
+        )
+        geometryTween:Play()
+    end
+
+    local function AtDockPosition()
+        return UDim2.new(
+            0.5, 0, 0, dockOffset + dockHeight / 2
+        )
+    end
+
+    local function ShowDock(id)
+        if id ~= transitionId or not minimized or not gui.Parent then
+            return
+        end
+
+        main.Visible = false
+        dock.Position = UDim2.new(0.5, 0, 0, dockOffset - 8)
+        dockScale.Scale = 0.92
+        dock.GroupTransparency = 1
+        dock.Visible = true
+        dockButton.Selectable = true
+
+        Animate(dock, {
+            Position = UDim2.new(0.5, 0, 0, dockOffset),
+            GroupTransparency = 0
+        }, 0.22)
+        Animate(dockScale, {Scale = 1}, 0.25)
+    end
+
+    function window:SetMinimized(state)
+        state = state == true
+        if state == minimized or not gui.Parent then
+            return
+        end
+
+        transitionId += 1
+        local id = transitionId
+
+        if state and fullyExpanded then
+            expandedSize = main.Size
+            expandedPosition = main.Position
+            fullyExpanded = false
+        end
+
+        minimized = state
+        minimize.Text = state and "+" or "−"
+
+        if useDock then
+            if state then
+                -- Morph the existing panel into a compact top-center capsule.
+                dock.Visible = false
+                dockButton.Selectable = false
+                main.Visible = true
+                SetChrome(false)
+
+                TweenGeometry({
+                    Size = UDim2.fromOffset(dockWidth, dockHeight),
+                    Position = AtDockPosition()
+                }, 0.3)
+
+                task.delay(0.3, function()
+                    ShowDock(id)
+                end)
+            else
+                dockButton.Selectable = false
+
+                if dock.Visible then
+                    Animate(dock, {GroupTransparency = 1}, 0.12)
+                    Animate(dockScale, {Scale = 0.94}, 0.12)
+
+                    task.delay(0.12, function()
+                        if id == transitionId and not minimized and gui.Parent then
+                            dock.Visible = false
+                        end
+                    end)
+                end
+
+                -- Resume from its current position if interrupted mid-animation.
+                main.Visible = true
+                SetChrome(false)
+
+                TweenGeometry({
+                    Size = expandedSize,
+                    Position = expandedPosition
+                }, 0.3)
+
+                task.delay(0.3, function()
+                    if id ~= transitionId or minimized or not gui.Parent then
+                        return
+                    end
+                    SetChrome(true)
+                    fullyExpanded = true
+                end)
+            end
+        else
+            -- Traditional collapsed title bar, available by default.
+            if state then
+                sidebar.Visible = false
+                content.Visible = false
+                if resizeGrip then resizeGrip.Visible = false end
+
+                TweenGeometry({
+                    Size = UDim2.new(
+                        expandedSize.X.Scale, expandedSize.X.Offset,
+                        0, 52
+                    )
+                }, 0.25)
+            else
+                -- Preserve a title-bar drag made while collapsed.
+                expandedPosition = main.Position
+
+                TweenGeometry({
+                    Size = expandedSize,
+                    Position = expandedPosition
+                }, 0.25)
+
+                task.delay(0.25, function()
+                    if id ~= transitionId or minimized or not gui.Parent then
+                        return
+                    end
+                    SetChrome(true)
+                    fullyExpanded = true
+                end)
+            end
+        end
+    end
+
+    minimize.Activated:Connect(function()
+        window:SetMinimized(not minimized)
+    end)
+
+    dockButton.Activated:Connect(function()
+        window:SetMinimized(false)
+    end)
+
+    if options.Resizable == true then
+        resizeGrip = Button(
+            main, "◢",
+            UDim2.fromOffset(18, 18),
+            UDim2.new(1, -20, 1, -20)
+        )
+        resizeGrip.BackgroundTransparency = 1
+        resizeGrip.TextSize = 12
+        resizeGrip.Selectable = false
+        resizeGrip.ZIndex = 5
+        SetProperty(resizeGrip, "TextColor3", theme.Muted)
+
+        local resizeDetector = Create("UIDragDetector", {
+            ResponseStyle =
+                Enum.UIDragDetectorResponseStyle.CustomOffset
+        }, resizeGrip)
+
+        local startPointer
+        local startSize
+        local startPosition
+
+        resizeDetector.DragStart:Connect(function(position)
+            if minimized or not fullyExpanded then
+                startPointer = nil
+                return
+            end
+
+            startPointer = position
+            startSize = main.AbsoluteSize
+            startPosition = main.Position
+
+            -- Keep the initial dimensions, then permit the larger configured range.
+            main.Size = UDim2.fromOffset(
+                startSize.X, startSize.Y
             )
-            or expandedSize
-    }, 0.25)
-end
+            sizeConstraint.MaxSize = maxWindowSize
+        end)
 
-minimize.Activated:Connect(function()
-    window:SetMinimized(not minimized)
-end)
+        resizeDetector.DragContinue:Connect(function(position)
+            if not startPointer or minimized then return end
+
+            local delta = position - startPointer
+            local canvas = gui.AbsoluteSize
+            local maxWidth = math.max(1, math.min(
+                maxWindowSize.X,
+                canvas.X > 0 and canvas.X - 16 or maxWindowSize.X
+            ))
+            local maxHeight = math.max(1, math.min(
+                maxWindowSize.Y,
+                canvas.Y > 0 and canvas.Y - 16 or maxWindowSize.Y
+            ))
+
+            local width = math.clamp(
+                startSize.X + delta.X,
+                math.min(minWindowSize.X, maxWidth), maxWidth
+            )
+            local height = math.clamp(
+                startSize.Y + delta.Y,
+                math.min(minWindowSize.Y, maxHeight), maxHeight
+            )
+
+            main.Size = UDim2.fromOffset(width, height)
+            main.Position = startPosition + UDim2.fromOffset(
+                (width - startSize.X) / 2,
+                (height - startSize.Y) / 2
+            )
+            expandedSize = main.Size
+            expandedPosition = main.Position
+        end)
+
+        resizeDetector.DragEnd:Connect(function()
+            startPointer = nil
+        end)
+    end
 
     function window:Destroy()
         gui:Destroy()
@@ -706,6 +1030,25 @@ end
                 UDim2.new()
             )
 
+            if config.Description then
+                button.Text = ""
+                button.Size = UDim2.new(1, -6, 0, 64)
+
+                Label(button, name,
+                    UDim2.new(1, -24, 0, 28),
+                    UDim2.fromOffset(12, 4))
+
+                local description = Label(button,
+                    tostring(config.Description),
+                    UDim2.new(1, -24, 0, 27),
+                    UDim2.fromOffset(12, 31))
+
+                description.TextSize = 11
+                description.TextWrapped = true
+                description.TextTruncate = Enum.TextTruncate.AtEnd
+                SetProperty(description, "TextColor3", theme.Muted)
+            end
+
             button.Activated:Connect(function()
                 if config.Callback then
                     config.Callback()
@@ -744,12 +1087,28 @@ end
                 UDim2.new()
             )
 
-            Label(
+            local caption = Label(
                 row,
                 name,
                 UDim2.new(1, -72, 1, 0),
                 UDim2.fromOffset(12, 0)
             )
+
+            if config.Description then
+                row.Size = UDim2.new(1, -6, 0, 64)
+                caption.Size = UDim2.new(1, -72, 0, 28)
+                caption.Position = UDim2.fromOffset(12, 4)
+
+                local description = Label(row,
+                    tostring(config.Description),
+                    UDim2.new(1, -72, 0, 27),
+                    UDim2.fromOffset(12, 31))
+
+                description.TextSize = 11
+                description.TextWrapped = true
+                description.TextTruncate = Enum.TextTruncate.AtEnd
+                SetProperty(description, "TextColor3", theme.Muted)
+            end
 
             local track = Create("Frame", {
                 AnchorPoint = Vector2.new(1, 0.5),
@@ -1333,7 +1692,7 @@ end
                 UDim2.fromOffset(12, 8)
             )
 
-            plane.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
+            SetProperty(plane, "BackgroundColor3", Color3.fromHSV(hue, 1, 1))
             plane.Selectable = false
 
             local whiteLayer = Create("Frame", {
@@ -1389,7 +1748,7 @@ end
                 UDim2.fromOffset(12, 130)
             )
 
-            hueBar.BackgroundColor3 = Color3.new(1, 1, 1)
+            SetProperty(hueBar, "BackgroundColor3", Color3.new(1, 1, 1))
             hueBar.Selectable = false
 
             local hueColors = {}
@@ -1438,7 +1797,7 @@ end
             local picker = {}
 
             local function Render()
-                plane.BackgroundColor3 = Color3.fromHSV(hue, 1, 1)
+                SetProperty(plane, "BackgroundColor3", Color3.fromHSV(hue, 1, 1))
                 svMarker.Position = UDim2.fromScale(
                     saturation, 1 - brightness
                 )
@@ -1503,7 +1862,26 @@ end
                 end)
             end
 
-            BindPointer(plane, function(position)
+            -- Keep the drag hit areas above the display layers and markers.
+            local function InputSurface(parent)
+                local surface = Create("TextButton", {
+                    Text = "",
+                    BackgroundTransparency = 1,
+                    BorderSizePixel = 0,
+                    AutoButtonColor = false,
+                    Selectable = false,
+                    Active = true,
+                    Size = UDim2.fromScale(1, 1),
+                    ZIndex = 5
+                }, parent)
+
+                return surface
+            end
+
+            local planeInput = InputSurface(plane)
+            local hueInput = InputSurface(hueBar)
+
+            BindPointer(planeInput, function(position)
                 local size = plane.AbsoluteSize
                 if size.X <= 0 or size.Y <= 0 then return end
 
@@ -1520,7 +1898,7 @@ end
                 Update()
             end)
 
-            BindPointer(hueBar, function(position)
+            BindPointer(hueInput, function(position)
                 local width = hueBar.AbsoluteSize.X
                 if width <= 0 then return end
 
@@ -1551,6 +1929,45 @@ end
 
             Render()
             return picker
+        end
+
+        -- PARAGRAPH / INFORMATION CARD
+
+        function tab:Paragraph(name, text)
+            local card = Create("Frame", {
+                Size = UDim2.new(1, -6, 0, 0),
+                AutomaticSize = Enum.AutomaticSize.Y,
+                BackgroundColor3 = theme.Surface,
+                BorderSizePixel = 0
+            }, page)
+
+            Corner(card, 8)
+
+            Create("UIPadding", {
+                PaddingTop = UDim.new(0, 10),
+                PaddingBottom = UDim.new(0, 10),
+                PaddingLeft = UDim.new(0, 12),
+                PaddingRight = UDim.new(0, 12)
+            }, card)
+
+            Create("UIListLayout", {
+                Padding = UDim.new(0, 4),
+                SortOrder = Enum.SortOrder.LayoutOrder
+            }, card)
+
+            local heading = Label(card, tostring(name),
+                UDim2.new(1, 0, 0, 22), UDim2.new())
+            heading.Font = Enum.Font.GothamBold
+
+            local body = Label(card, tostring(text or ""),
+                UDim2.new(1, 0, 0, 18), UDim2.new())
+            body.TextSize = 13
+            body.TextWrapped = true
+            body.TextYAlignment = Enum.TextYAlignment.Top
+            body.AutomaticSize = Enum.AutomaticSize.Y
+            SetProperty(body, "TextColor3", theme.Muted)
+
+            return card
         end
 
         return tab
